@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>スペースシューター</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      font-family: 'Courier New', monospace;
+      color: #fff;
+    }
+    #ui {
+      display: flex;
+      gap: 24px;
+      margin-bottom: 8px;
+      font-size: 16px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    canvas { border: 2px solid #333; display: block; }
+    #message { margin-top: 7px; font-size: 12px; color: #555; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <span>スコア: <span id="score">0</span></span>
+    <span>ライフ: <span id="lives">❤❤❤</span></span>
+    <span>レベル: <span id="level">1</span></span>
+    <span id="powerup-ui" style="font-size:12px;color:#aaa;display:none">
+      PW: <span id="powerup-name"></span> <span id="powerup-timer"></span>
+    </span>
+    <span id="mute-btn" style="cursor:pointer;color:#555;font-size:12px" title="M キーでミュート">♪ ON</span>
+  </div>
+  <canvas id="game" width="480" height="640"></canvas>
+  <div id="message">← → 移動 &nbsp;|&nbsp; スペース 射撃 &nbsp;|&nbsp; P ポーズ &nbsp;|&nbsp; M ミュート</div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+
+    // ================================================================ AUDIO
+    const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
+    let audioCtx = null;
+    let masterGain = null;
+    let muted = false;
+
+    function ensureAudio() {
+      if (!audioCtx) {
+        audioCtx = new AudioCtxClass();
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.55;
+        masterGain.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      return audioCtx;
+    }
+
+    function setMute(m) {
+      muted = m;
+      if (masterGain) masterGain.gain.value = muted ? 0 : 0.55;
+      document.getElementById('mute-btn').textContent = muted ? '♪ OFF' : '♪ ON';
+      document.getElementById('mute-btn').style.color = muted ? '#333' : '#555';
+    }
+
+    // --- SFX ---
+    function sfxShoot() {
+      if (!audioCtx) return;
+      const ac = audioCtx, t = ac.currentTime;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'square';
+      o.frequency.setValueAtTime(900, t);
+      o.frequency.exponentialRampToValueAtTime(450, t + 0.05);
+      g.gain.setValueAtTime(0.08, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06);
+      o.connect(g); g.connect(masterGain);
+      o.start(t); o.stop(t + 0.07);
+    }
+
+    function sfxExplosion(big = false) {
+      if (!audioCtx) return;
+      const ac = audioCtx, dur = big ? 0.55 : 0.22, vol = big ? 0.5 : 0.22;
+      const len = Math.ceil(ac.sampleRate * dur);
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 0.4);
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      const filt = ac.createBiquadFilter();
+      filt.type = 'lowpass'; filt.frequency.value = big ? 1400 : 700;
+      const g = ac.createGain();
+      const t = ac.currentTime;
+      g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(filt); filt.connect(g); g.connect(masterGain);
+      src.start(t); src.stop(t + dur + 0.02);
+    }
+
+    function sfxHit() {
+      if (!audioCtx) return;
+      const ac = audioCtx, t = ac.currentTime;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(280, t);
+      o.frequency.exponentialRampToValueAtTime(60, t + 0.22);
+      g.gain.setValueAtTime(0.28, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.25);
+      o.connect(g); g.connect(masterGain);
+      o.start(t); o.stop(t + 0.27);
+    }
+
+    function sfxPowerup() {
+      if (!audioCtx) return;
+      const ac = audioCtx;
+      [523.25, 659.25, 784, 1046.5].forEach((f, i) => {
+        const t = ac.currentTime + i * 0.07;
+        const o = ac.createOscillator(), g = ac.createGain();
+        o.type = 'square'; o.frequency.value = f;
+        g.gain.setValueAtTime(0.09, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+        o.connect(g); g.connect(masterGain);
+        o.start(t); o.stop(t + 0.1);
+      });
+    }
+
+    function sfxBossHit() {
+      if (!audioCtx) return;
+      const ac = audioCtx, t = ac.currentTime;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'square';
+      o.frequency.setValueAtTime(180, t); o.frequency.exponentialRampToValueAtTime(90, t + 0.05);
+      g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06);
+      o.connect(g); g.connect(masterGain);
+      o.start(t); o.stop(t + 0.07);
+    }
+
+    function sfxBossDie() {
+      [880, 659, 440, 220, 110, 55].forEach((f, i) => {
+        setTimeout(() => {
+          if (!audioCtx) return;
+          sfxExplosion(true);
+          const ac = audioCtx, t = ac.currentTime;
+          const o = ac.createOscillator(), g = ac.createGain();
+          o.type = 'sawtooth';
+          o.frequency.setValueAtTime(f, t);
+          o.frequency.exponentialRampToValueAtTime(f * 0.25, t + 0.45);
+          g.gain.setValueAtTime(0.22, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.48);
+          o.connect(g); g.connect(masterGain);
+          o.start(t); o.stop(t + 0.5);
+        }, i * 130);
+      });
+    }
+
+    function sfxLaserCharge() {
+      if (!audioCtx) return;
+      const ac = audioCtx, t = ac.currentTime;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(200, t);
+      o.frequency.linearRampToValueAtTime(1200, t + 1.4);
+      g.gain.setValueAtTime(0.04, t); g.gain.setValueAtTime(0.13, t + 1.3);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.55);
+      o.connect(g); g.connect(masterGain);
+      o.start(t); o.stop(t + 1.6);
+    }
+
+    function sfxLaserFire() {
+      if (!audioCtx) return;
+      const ac = audioCtx, t = ac.currentTime;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(800, t);
+      o.frequency.linearRampToValueAtTime(200, t + 1.4);
+      g.gain.setValueAtTime(0.18, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 1.5);
+      o.connect(g); g.connect(masterGain);
+      o.start(t); o.stop(t + 1.55);
+    }
+
+    // --- BGM Sequencer ---
+    // Note frequencies
+    const G2=98, A2=110, B2=123.5, C3=130.8, D3=146.8, E3=164.8, G3=196, A3=220;
+    const C4=261.6, D4=293.7, E4=329.6, F4=349.2, G4=392, A4=440, B4=493.9;
+    const C5=523.3, D5=587.3, E5=659.3, F5=698.5, G5=784, A5=880;
+    const D2=73.4, E2=82.4, F2=87.3;
+
+    const BGM = {
+      normal: {
+        bpm: 150,
+        // 32-step (4 bars of 8th notes) — G major pentatonic, upbeat
+        melody: [
+          G5,null, E5,null, D5,B4, D5,null,
+          E5,null, G5,A5,  G5,null, E5,null,
+          D5,null, B4,null, D5,E5, G5,null,
+          A5,G5,  E5,null, D5,null, G5,null,
+        ],
+        bass: [
+          G3,null,null,null, D3,null,null,null,
+          C3,null,null,null, D3,null,null,null,
+          G3,null,null,null, D3,null,null,null,
+          C3,null, D3,null,  G2,null,null,null,
+        ],
+        drums: [
+          'k','h','h','h', 's','h','k','h',
+          'k','h','h','h', 's','h','h','h',
+          'k','h','h','h', 's','h','k','h',
+          'k','h','h','h', 's','h','s','h',
+        ],
+      },
+      boss: {
+        bpm: 182,
+        // A minor, tense + fast
+        melody: [
+          A4,null, A4,C5,  null,A4, G4,null,
+          F4,null, E4,null, D4,null, E4,null,
+          A4,null, C5,E5,  null,C5, A4,null,
+          G4,F4,  E4,null, A4,null,null,null,
+        ],
+        bass: [
+          A2,null,null,null, A2,null, E2,null,
+          A2,null,null,null, F2,null, G2,null,
+          A2,null,null,null, A2,null, E2,null,
+          D2,null, E2,null,  A2,null,null,null,
+        ],
+        drums: [
+          'k','h','s','h', 'k','h','s','h',
+          'k','k','h','s', 'h','k','s','h',
+          'k','h','s','h', 'k','h','s','h',
+          'k','k','s','h', 'k','s','k','h',
+        ],
+      },
+    };
+
+    let bgmInterval = null;
+    let bgmStep = 0;
+    let bgmType = null;
+    let nextNoteTime = 0;
+    const LOOK_AHEAD = 0.12;
+    const SCHED_MS = 40;
+
+    function scheduleStep(t) {
+      if (!audioCtx || !bgmType) return;
+      const seq = BGM[bgmType];
+      const stepLen = 60 / seq.bpm / 2; // 8th note
+      const step = bgmStep % seq.melody.length;
+
+      // Melody
+      const mf = seq.melody[step];
+      if (mf) {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'square'; o.frequency.value = mf;
+        g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.0001, t + stepLen * 0.78);
+        o.connect(g); g.connect(masterGain); o.start(t); o.stop(t + stepLen);
+      }
+
+      // Bass
+      const bf = seq.bass[step];
+      if (bf) {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'triangle'; o.frequency.value = bf;
+        g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.0001, t + stepLen * 0.88);
+        o.connect(g); g.connect(masterGain); o.start(t); o.stop(t + stepLen);
+      }
+
+      // Drums
+      const d = seq.drums[step];
+      if (d === 'k') {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.type = 'sine';
+        o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(0.01, t + 0.12);
+        g.gain.setValueAtTime(0.55, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+        o.connect(g); g.connect(masterGain); o.start(t); o.stop(t + 0.16);
+      } else if (d === 's') {
+        const len = Math.ceil(audioCtx.sampleRate * 0.11);
+        const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+        const src = audioCtx.createBufferSource(); src.buffer = buf;
+        const filt = audioCtx.createBiquadFilter(); filt.type = 'highpass'; filt.frequency.value = 2200;
+        const g = audioCtx.createGain();
+        g.gain.setValueAtTime(0.22, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+        src.connect(filt); filt.connect(g); g.connect(masterGain);
+        src.start(t); src.stop(t + 0.11);
+      } else if (d === 'h') {
+        const len = Math.ceil(audioCtx.sampleRate * 0.035);
+        const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+        const src = audioCtx.createBufferSource(); src.buffer = buf;
+        const filt = audioCtx.createBiquadFilter(); filt.type = 'highpass'; filt.frequency.value = 7000;
+        const g = audioCtx.createGain();
+        g.gain.setValueAtTime(0.05, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.025);
+        src.connect(filt); filt.connect(g); g.connect(masterGain);
+        src.start(t); src.stop(t + 0.035);
+      }
+
+      bgmStep++;
+      nextNoteTime += stepLen;
+    }
+
+    function runScheduler() {
+      if (!audioCtx || !bgmType) return;
+      while (nextNoteTime < audioCtx.currentTime + LOOK_AHEAD) scheduleStep(nextNoteTime);
+    }
+
+    function startBgm(type) {
+      if (bgmType === type) return;
+      stopBgm();
+      ensureAudio();
+      bgmType = type;
+      bgmStep = 0;
+      nextNoteTime = audioCtx.currentTime + 0.08;
+      bgmInterval = setInterval(runScheduler, SCHED_MS);
+    }
+
+    function stopBgm() {
+      bgmType = null;
+      if (bgmInterval) { clearInterval(bgmInterval); bgmInterval = null; }
+    }
+
+    // ================================================================ STATE
+    let score = 0, lives = 3, level = 1;
+    let paused = false, gameOver = false, started = false;
+
+    // ================================================================ PLAYER
+    const player = { x: W/2, y: H-60, w: 40, h: 30, speed: 5, color: '#4af' };
+
+    // ================================================================ COLLECTIONS
+    let bullets = [], enemyBullets = [], enemies = [], particles = [], stars = [], powerups = [];
+
+    // ================================================================ POWER-UPS
+    const POWERS = {
+      spread: { label: 'SPREAD', color: '#f80', duration: 360 },
+      rapid:  { label: 'RAPID',  color: '#ff0', duration: 360 },
+      shield: { label: 'SHIELD', color: '#4af', duration: 480 },
+      life:   { label: 'LIFE',   color: '#f4a', duration: 0 },
+      bomb:   { label: 'BOMB',   color: '#c4f', duration: 0 },
+    };
+    const POWER_KEYS = Object.keys(POWERS);
+    let playerPower = null, powerTimer = 0, shieldActive = false;
+
+    // ================================================================ BOSS
+    let boss = null, laser = null, bossIntro = 0, waveTimer = 0;
+
+    // ================================================================ STARS
+    for (let i = 0; i < 80; i++)
+      stars.push({ x: Math.random()*W, y: Math.random()*H, s: Math.random()*2+0.5, sp: Math.random()*0.5+0.2 });
+
+    // ================================================================ INPUT
+    const keys = {};
+    document.addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (e.code === 'KeyP') paused = !paused;
+      if (e.code === 'KeyM') setMute(!muted);
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!started) { started = true; ensureAudio(); startBgm('normal'); spawnWave(); return; }
+        shoot();
+      }
+      if ((e.code === 'Space' || e.code === 'Enter') && gameOver) restart();
+    });
+    document.addEventListener('keyup', e => keys[e.code] = false);
+    document.getElementById('mute-btn').addEventListener('click', () => setMute(!muted));
+
+    // ================================================================ SHOOT
+    let shootCooldown = 0;
+    function shoot() {
+      if (shootCooldown > 0 || gameOver || paused) return;
+      const bx = player.x, by = player.y - player.h/2;
+      if (playerPower === 'spread') {
+        bullets.push({ x:bx, y:by, w:4, h:12, speed:9, color:'#f80', angle: 0 });
+        bullets.push({ x:bx, y:by, w:4, h:12, speed:9, color:'#f80', angle:-0.25 });
+        bullets.push({ x:bx, y:by, w:4, h:12, speed:9, color:'#f80', angle: 0.25 });
+      } else {
+        bullets.push({ x:bx, y:by, w:4, h:12, speed:9, color:'#ff4', angle: 0 });
+      }
+      shootCooldown = playerPower === 'rapid' ? 4 : 12;
+      sfxShoot();
+    }
+
+    // ================================================================ WAVES
+    function isBossLevel() { return level % 3 === 0; }
+
+    function spawnWave() {
+      if (isBossLevel()) { bossIntro = 150; startBgm('boss'); return; }
+      const cols = 8, rows = 2 + Math.min(level-1, 3);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          enemies.push({
+            x: 50 + c*50, y: 60 + r*45,
+            w: 32, h: 24,
+            hp: 1 + Math.floor(level/3),
+            dx: (1 + level*0.15) * (Math.random() > 0.5 ? 1 : -1),
+            shootTimer: Math.random()*120,
+            color: r===0 ? '#f55' : r===1 ? '#fa0' : '#a5f',
+            points: (r+1)*10,
+          });
+        }
+      }
+    }
+
+    // ================================================================ BOSS
+    function spawnBoss() {
+      const maxHp = 20 + level*6;
+      boss = {
+        x: W/2, y: -90, w: 84, h: 64,
+        hp: maxHp, maxHp,
+        dx: 1.4 + level*0.12,
+        phase: 1, entering: true, targetY: 100,
+        angle: 0,
+        shootTimer: 80, burstTimer: 200, laserTimer: 350,
+        color: '#f0f',
+        points: 600*level,
+      };
+      laser = null;
+    }
+
+    function bossAimedShot() {
+      const dx = player.x - boss.x, dy = player.y - boss.y;
+      const len = Math.sqrt(dx*dx + dy*dy) || 1;
+      const spd = 3.5 + level*0.15;
+      enemyBullets.push({ x:boss.x, y:boss.y+boss.h/2, vx:dx/len*spd, vy:dy/len*spd, w:8, h:8, color:'#f0f' });
+    }
+
+    function bossBurst(count) {
+      const spd = 2.8 + level*0.1;
+      for (let i = 0; i < count; i++) {
+        const a = (Math.PI*2/count)*i;
+        enemyBullets.push({ x:boss.x, y:boss.y, vx:Math.sin(a)*spd, vy:Math.cos(a)*spd, w:6, h:6, color:'#f5a' });
+      }
+    }
+
+    let laserChargeSound = false;
+    function startLaser() {
+      laser = { charging:true, chargeTimer:90, x:boss.x, sweeping:false, sweepX:0, life:0, hitCooldown:0 };
+      laserChargeSound = false;
+    }
+
+    function updateBoss() {
+      if (!boss) return;
+      boss.angle += 0.025;
+
+      if (boss.entering) {
+        boss.y += 2.5;
+        if (boss.y >= boss.targetY) { boss.y = boss.targetY; boss.entering = false; }
+        return;
+      }
+
+      const speedMul = boss.phase === 2 ? 1.7 : 1;
+      boss.x += boss.dx * speedMul;
+      if (boss.x + boss.w/2 > W-20 || boss.x - boss.w/2 < 20) boss.dx *= -1;
+      if (boss.phase === 2) boss.y = boss.targetY + Math.sin(boss.angle*1.5) * 22;
+
+      if (boss.phase === 1 && boss.hp <= boss.maxHp/2) {
+        boss.phase = 2; boss.color = '#f44';
+        for (let i = 0; i < 4; i++)
+          explode(boss.x+(Math.random()-.5)*70, boss.y+(Math.random()-.5)*50, '#f0f');
+      }
+
+      const sInt = boss.phase === 1 ? 70 : 42;
+      const bInt = boss.phase === 1 ? 200 : 130;
+      const lInt = boss.phase === 1 ? 350 : 210;
+
+      boss.shootTimer--;
+      if (boss.shootTimer <= 0) { bossAimedShot(); boss.shootTimer = sInt; }
+
+      boss.burstTimer--;
+      if (boss.burstTimer <= 0) { bossBurst(boss.phase===1 ? 8 : 12); boss.burstTimer = bInt; sfxExplosion(false); }
+
+      boss.laserTimer--;
+      if (boss.laserTimer <= 0 && !laser) { startLaser(); boss.laserTimer = lInt; }
+
+      if (laser) {
+        if (laser.charging) {
+          laser.x = boss.x;
+          if (!laserChargeSound) { sfxLaserCharge(); laserChargeSound = true; }
+          laser.chargeTimer--;
+          if (laser.chargeTimer <= 0) {
+            laser.charging = false; laser.sweeping = true;
+            laser.sweepX = 0; laser.life = 90;
+            sfxLaserFire();
+          }
+        } else if (laser.sweeping) {
+          laser.sweepX = W * (1 - laser.life/90);
+          laser.life--;
+          if (laser.hitCooldown > 0) laser.hitCooldown--;
+          if (Math.abs(player.x - laser.sweepX) < 22 && laser.hitCooldown === 0) {
+            laser.hitCooldown = 30;
+            if (shieldActive) { shieldActive = false; playerPower = null; explode(player.x, player.y, '#4af'); sfxHit(); }
+            else { lives--; explode(player.x, player.y, '#4af'); sfxHit(); if (lives <= 0) { gameOver = true; stopBgm(); } }
+          }
+          if (laser.life <= 0) laser = null;
+        }
+      }
+
+      bullets.forEach(b => {
+        if (!b.dead && !boss.dead && hits(b, boss)) {
+          b.dead = true; boss.hp--;
+          sfxBossHit();
+          explode(b.x, b.y, '#fff', 6);
+          if (boss.hp <= 0) { boss.dead = true; killBoss(); }
+        }
+      });
+    }
+
+    function killBoss() {
+      score += boss.points;
+      sfxBossDie();
+      for (let i = 0; i < 8; i++) {
+        setTimeout(() => {
+          if (!boss && audioCtx) {
+            const cx = W/2 + (Math.random()-.5)*100, cy = 100 + Math.random()*80;
+            for (let j = 0; j < 18; j++)
+              explode(cx+(Math.random()-.5)*40, cy+(Math.random()-.5)*40,
+                ['#f0f','#f55','#ff0','#f80','#fff'][Math.floor(Math.random()*5)]);
+          }
+        }, i*120);
+      }
+      for (let i = 0; i < 3; i++) {
+        const type = POWER_KEYS[Math.floor(Math.random()*POWER_KEYS.length)];
+        powerups.push({ x:boss.x+(Math.random()-.5)*80, y:boss.y+boss.h/2, type, w:22, h:22, vy:1.5, angle:0 });
+      }
+      boss = null; laser = null;
+      // Return to normal BGM after short delay
+      setTimeout(() => { if (!gameOver) startBgm('normal'); }, 1200);
+    }
+
+    function enemyShoot(e) {
+      enemyBullets.push({ x:e.x, y:e.y+e.h/2, vx:0, vy:3+level*0.3, w:4, h:10, color:'#f55' });
+    }
+
+    // ================================================================ POWER-UPS
+    function spawnPowerup(x, y) {
+      if (Math.random() > 0.22) return;
+      const type = POWER_KEYS[Math.floor(Math.random()*POWER_KEYS.length)];
+      powerups.push({ x, y, type, w:22, h:22, vy:1.8, angle:0 });
+    }
+
+    function applyPowerup(type) {
+      if (type === 'life') {
+        lives = Math.min(lives+1, 5);
+      } else if (type === 'bomb') {
+        enemies.forEach(e => { explode(e.x, e.y, e.color); score += e.points*level; e.dead = true; });
+        enemies = [];
+        sfxExplosion(true);
+      } else {
+        playerPower = type; powerTimer = POWERS[type].duration;
+        if (type === 'shield') shieldActive = true;
+      }
+      sfxPowerup();
+      explode(player.x, player.y, POWERS[type].color);
+    }
+
+    // ================================================================ PARTICLES
+    function explode(x, y, color, count=12) {
+      for (let i = 0; i < count; i++) {
+        const a = Math.random()*Math.PI*2, spd = Math.random()*3+1;
+        particles.push({ x, y, vx:Math.cos(a)*spd, vy:Math.sin(a)*spd, life:1, decay:Math.random()*0.03+0.02, r:Math.random()*3+1, color });
+      }
+    }
+
+    // ================================================================ COLLISION
+    function hits(a, b) {
+      return a.x-a.w/2 < b.x+b.w/2 && a.x+a.w/2 > b.x-b.w/2 &&
+             a.y-a.h/2 < b.y+b.h/2 && a.y+a.h/2 > b.y-b.h/2;
+    }
+
+    // ================================================================ UPDATE
+    function update() {
+      if (!started || paused || gameOver) return;
+
+      stars.forEach(s => { s.y += s.sp; if (s.y > H) s.y = 0; });
+
+      if (bossIntro > 0) { bossIntro--; if (bossIntro === 0) spawnBoss(); return; }
+
+      if (keys['ArrowLeft'])  player.x = Math.max(player.w/2, player.x - player.speed);
+      if (keys['ArrowRight']) player.x = Math.min(W-player.w/2, player.x + player.speed);
+      if (keys['Space']) shoot();
+      if (shootCooldown > 0) shootCooldown--;
+
+      // Power-up timer
+      if (playerPower && POWERS[playerPower].duration > 0) {
+        powerTimer--;
+        if (powerTimer <= 0) { playerPower = null; shieldActive = false; }
+      }
+
+      // Power-up items
+      powerups.forEach(p => { p.y += p.vy; p.angle += 0.05; });
+      powerups = powerups.filter(p => p.y < H+30);
+      powerups.forEach(p => {
+        if (!p.collected && hits(p, { x:player.x, y:player.y, w:player.w, h:player.h })) {
+          p.collected = true; applyPowerup(p.type);
+        }
+      });
+      powerups = powerups.filter(p => !p.collected);
+
+      // Player bullets
+      bullets.forEach(b => {
+        b.y -= b.speed * Math.cos(b.angle||0);
+        b.x += b.speed * Math.sin(b.angle||0);
+      });
+      bullets = bullets.filter(b => b.y > -b.h && b.x > -20 && b.x < W+20);
+
+      // Enemy bullets (vx/vy)
+      enemyBullets.forEach(b => { b.x += b.vx||0; b.y += b.vy||0; });
+      enemyBullets = enemyBullets.filter(b => b.y < H+20 && b.x > -20 && b.x < W+20);
+
+      // Normal enemies
+      enemies.forEach(e => {
+        e.x += e.dx;
+        if (e.x+e.w/2 > W-10 || e.x-e.w/2 < 10) { e.dx *= -1; e.y += 12; }
+        e.shootTimer--;
+        if (e.shootTimer <= 0) {
+          enemyShoot(e);
+          e.shootTimer = Math.max(20, 80 - level*5 + Math.random()*60);
+        }
+        if (e.y+e.h/2 > H-80) { gameOver = true; stopBgm(); }
+      });
+
+      // Bullets vs enemies
+      bullets.forEach(b => {
+        enemies.forEach(e => {
+          if (!b.dead && !e.dead && hits(b, e)) {
+            b.dead = true; e.hp--;
+            if (e.hp <= 0) {
+              e.dead = true; score += e.points*level;
+              explode(e.x, e.y, e.color); spawnPowerup(e.x, e.y);
+              sfxExplosion(false);
+            }
+          }
+        });
+      });
+      bullets = bullets.filter(b => !b.dead);
+      enemies = enemies.filter(e => !e.dead);
+
+      // Boss
+      updateBoss();
+      bullets = bullets.filter(b => !b.dead);
+      if (boss && boss.dead) boss = null;
+
+      // Enemy bullets vs player
+      enemyBullets.forEach(b => {
+        if (!b.dead && hits(b, { x:player.x, y:player.y, w:player.w, h:player.h })) {
+          b.dead = true;
+          if (shieldActive) { shieldActive = false; playerPower = null; explode(player.x, player.y, '#4af'); sfxHit(); }
+          else { lives--; explode(player.x, player.y, '#4af'); sfxHit(); if (lives <= 0) { gameOver = true; stopBgm(); } }
+        }
+      });
+      enemyBullets = enemyBullets.filter(b => !b.dead);
+
+      particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.life -= p.decay; });
+      particles = particles.filter(p => p.life > 0);
+
+      // Next wave
+      if (!boss && enemies.length === 0 && bossIntro === 0) {
+        level++;
+        waveTimer++;
+        if (waveTimer > 60) { waveTimer = 0; spawnWave(); }
+      }
+
+      // UI
+      document.getElementById('score').textContent = score;
+      document.getElementById('lives').textContent = '❤'.repeat(Math.max(0, lives));
+      document.getElementById('level').textContent = level + (isBossLevel() ? ' ★BOSS★' : '');
+      const puUI = document.getElementById('powerup-ui');
+      if (playerPower && POWERS[playerPower].duration > 0) {
+        puUI.style.display = '';
+        document.getElementById('powerup-name').textContent = POWERS[playerPower].label;
+        document.getElementById('powerup-name').style.color = POWERS[playerPower].color;
+        document.getElementById('powerup-timer').textContent = Math.ceil(powerTimer/60)+'s';
+      } else { puUI.style.display = 'none'; }
+    }
+
+    // ================================================================ DRAW
+    function drawShip(x, y, w, h, color, dir) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      if (dir === 'up') {
+        ctx.moveTo(x, y-h/2); ctx.lineTo(x-w/2, y+h/2);
+        ctx.lineTo(x-w/4, y+h/4); ctx.lineTo(x+w/4, y+h/4); ctx.lineTo(x+w/2, y+h/2);
+      } else {
+        ctx.moveTo(x, y+h/2); ctx.lineTo(x-w/2, y-h/2);
+        ctx.lineTo(x-w/4, y-h/4); ctx.lineTo(x+w/4, y-h/4); ctx.lineTo(x+w/2, y-h/2);
+      }
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#fff8';
+      ctx.beginPath(); ctx.arc(x, dir==='up' ? y+h/4 : y-h/4, 4, 0, Math.PI*2); ctx.fill();
+    }
+
+    function drawBoss() {
+      if (!boss) return;
+      const bc = boss.color;
+      if (laser && laser.charging && Math.floor(laser.chargeTimer/5)%2===0) {
+        ctx.fillStyle = '#fff2'; ctx.fillRect(boss.x-boss.w/2, boss.y-boss.h/2, boss.w, boss.h);
+      }
+      ctx.save(); ctx.translate(boss.x, boss.y);
+      ctx.fillStyle = bc; ctx.shadowColor = bc; ctx.shadowBlur = 24;
+      ctx.beginPath();
+      ctx.moveTo(0, boss.h/2); ctx.lineTo(-boss.w/2, -boss.h/4);
+      ctx.lineTo(-boss.w/3, -boss.h/2); ctx.lineTo(0, -boss.h/5);
+      ctx.lineTo(boss.w/3, -boss.h/2); ctx.lineTo(boss.w/2, -boss.h/4);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = bc+'77'; ctx.shadowBlur = 14;
+      [-1, 1].forEach(s => {
+        ctx.beginPath(); ctx.ellipse(s*boss.w/3, 0, boss.w/5, boss.h/7, 0, 0, Math.PI*2); ctx.fill();
+      });
+      ctx.fillStyle = '#fff'; ctx.shadowColor = '#fff'; ctx.shadowBlur = 14;
+      ctx.beginPath(); ctx.arc(0, 0, 9, 0, Math.PI*2); ctx.fill();
+      ctx.shadowBlur = 0; ctx.restore();
+
+      if (laser) {
+        if (laser.charging) {
+          const prog = 1 - laser.chargeTimer/90;
+          ctx.strokeStyle = `rgba(255,0,255,${prog*0.9})`; ctx.lineWidth = 2 + prog*5;
+          ctx.shadowColor = '#f0f'; ctx.shadowBlur = 14*prog;
+          ctx.setLineDash([6, 4]);
+          ctx.beginPath(); ctx.moveTo(boss.x, boss.y+boss.h/2); ctx.lineTo(boss.x, H); ctx.stroke();
+          ctx.setLineDash([]); ctx.shadowBlur = 0;
+        } else if (laser.sweeping) {
+          const alpha = laser.life/90;
+          ctx.strokeStyle = `rgba(255,60,255,${alpha})`; ctx.lineWidth = 10;
+          ctx.shadowColor = '#f0f'; ctx.shadowBlur = 28;
+          ctx.beginPath(); ctx.moveTo(laser.sweepX, 0); ctx.lineTo(laser.sweepX, H); ctx.stroke();
+          ctx.fillStyle = `rgba(255,0,255,${alpha*0.12})`; ctx.fillRect(laser.sweepX-22, 0, 44, H);
+          ctx.shadowBlur = 0; ctx.lineWidth = 1;
+        }
+      }
+    }
+
+    function drawBossHP() {
+      if (!boss || boss.entering) return;
+      const bw = W-40, bh = 14, bx = 20, by = H-26;
+      ctx.fillStyle = '#222'; ctx.fillRect(bx, by, bw, bh);
+      const ratio = Math.max(0, boss.hp/boss.maxHp);
+      const hc = ratio > 0.5 ? '#f0f' : '#f44';
+      ctx.fillStyle = hc; ctx.shadowColor = hc; ctx.shadowBlur = 8;
+      ctx.fillRect(bx, by, bw*ratio, bh); ctx.shadowBlur = 0;
+      ctx.strokeStyle = '#555'; ctx.lineWidth = 1; ctx.strokeRect(bx, by, bw, bh);
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 10px Courier New';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(`BOSS  ${boss.hp} / ${boss.maxHp}`, bx+bw/2, by+bh/2);
+      ctx.textBaseline = 'alphabetic';
+    }
+
+    function draw() {
+      ctx.fillStyle = '#050510'; ctx.fillRect(0, 0, W, H);
+
+      stars.forEach(s => {
+        ctx.fillStyle = `rgba(255,255,255,${s.s/3})`; ctx.fillRect(s.x, s.y, s.s, s.s);
+      });
+
+      if (!started) {
+        ctx.fillStyle = '#4af'; ctx.font = 'bold 36px Courier New'; ctx.textAlign = 'center';
+        ctx.fillText('スペースシューター', W/2, H/2-50);
+        ctx.fillStyle = '#fff'; ctx.font = '18px Courier New';
+        ctx.fillText('スペースキーでスタート', W/2, H/2+5);
+        ctx.fillStyle = '#666'; ctx.font = '13px Courier New';
+        ctx.fillText('← → 移動  |  スペース 射撃  |  M ミュート', W/2, H/2+44);
+        ctx.fillStyle = '#444'; ctx.font = '11px Courier New';
+        ctx.fillText('Level 3, 6, 9… でボス登場！', W/2, H/2+72);
+        return;
+      }
+
+      // Boss intro
+      if (bossIntro > 0) {
+        const alpha = Math.min(1, (150-bossIntro)/20) * Math.min(1, bossIntro/20);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = '#f00'; ctx.font = 'bold 52px Courier New'; ctx.textAlign = 'center';
+        ctx.shadowColor = '#f00'; ctx.shadowBlur = 30;
+        ctx.fillText('⚠ BOSS ⚠', W/2, H/2-10); ctx.shadowBlur = 0;
+        ctx.fillStyle = '#fff'; ctx.font = '20px Courier New';
+        ctx.fillText('WARNING!', W/2, H/2+36);
+        ctx.globalAlpha = 1;
+        if (Math.floor(bossIntro/8)%2===0) { ctx.fillStyle='rgba(255,0,0,0.05)'; ctx.fillRect(0,0,W,H); }
+      }
+
+      // Particles
+      particles.forEach(p => {
+        ctx.globalAlpha = p.life; ctx.fillStyle = p.color;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI*2); ctx.fill();
+      });
+      ctx.globalAlpha = 1;
+
+      // Player bullets
+      bullets.forEach(b => {
+        ctx.fillStyle = b.color; ctx.shadowColor = b.color; ctx.shadowBlur = 8;
+        ctx.fillRect(b.x-b.w/2, b.y-b.h/2, b.w, b.h);
+      });
+
+      // Enemy bullets
+      enemyBullets.forEach(b => {
+        ctx.fillStyle = b.color; ctx.shadowColor = b.color; ctx.shadowBlur = 6;
+        ctx.beginPath(); ctx.arc(b.x, b.y, b.w/2, 0, Math.PI*2); ctx.fill();
+      });
+      ctx.shadowBlur = 0;
+
+      // Power-up items
+      powerups.forEach(p => {
+        const pw = POWERS[p.type];
+        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.angle);
+        ctx.shadowColor = pw.color; ctx.shadowBlur = 12;
+        ctx.strokeStyle = pw.color; ctx.lineWidth = 2;
+        ctx.strokeRect(-p.w/2, -p.h/2, p.w, p.h);
+        ctx.fillStyle = pw.color+'33'; ctx.fillRect(-p.w/2, -p.h/2, p.w, p.h);
+        ctx.shadowBlur = 0; ctx.fillStyle = '#fff'; ctx.font = 'bold 8px Courier New';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(pw.label.substring(0,2), 0, 0);
+        ctx.restore();
+      });
+
+      enemies.forEach(e => drawShip(e.x, e.y, e.w, e.h, e.color, 'down'));
+
+      drawBoss();
+
+      // Player
+      drawShip(player.x, player.y, player.w, player.h, player.color, 'up');
+      ctx.fillStyle = '#4af4';
+      ctx.beginPath(); ctx.arc(player.x, player.y, player.w*0.7, 0, Math.PI*2); ctx.fill();
+      if (shieldActive) {
+        ctx.strokeStyle = '#4af'; ctx.lineWidth = 3;
+        ctx.shadowColor = '#4af'; ctx.shadowBlur = 18;
+        ctx.beginPath(); ctx.arc(player.x, player.y, player.w+8, 0, Math.PI*2); ctx.stroke();
+        ctx.shadowBlur = 0; ctx.lineWidth = 1;
+      }
+
+      drawBossHP();
+
+      if (paused) {
+        ctx.fillStyle = '#0008'; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 40px Courier New'; ctx.textAlign = 'center';
+        ctx.fillText('PAUSE', W/2, H/2);
+        ctx.fillStyle = '#666'; ctx.font = '14px Courier New';
+        ctx.fillText('P キーで再開', W/2, H/2+36);
+      }
+
+      if (gameOver) {
+        ctx.fillStyle = '#0009'; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#f44'; ctx.font = 'bold 48px Courier New'; ctx.textAlign = 'center';
+        ctx.fillText('GAME OVER', W/2, H/2-30);
+        ctx.fillStyle = '#fff'; ctx.font = '22px Courier New';
+        ctx.fillText(`スコア: ${score}`, W/2, H/2+20);
+        ctx.fillStyle = '#aaa'; ctx.font = '15px Courier New';
+        ctx.fillText('スペース / Enter でリスタート', W/2, H/2+60);
+      }
+    }
+
+    // ================================================================ RESTART
+    function restart() {
+      score = 0; lives = 3; level = 1;
+      bullets = []; enemyBullets = []; enemies = []; particles = []; powerups = [];
+      boss = null; laser = null; bossIntro = 0; waveTimer = 0;
+      player.x = W/2; gameOver = false; shootCooldown = 0;
+      playerPower = null; powerTimer = 0; shieldActive = false;
+      startBgm('normal');
+      spawnWave();
+    }
+
+    // ================================================================ LOOP
+    function loop() { update(); draw(); requestAnimationFrame(loop); }
+    loop();
+  </script>
+</body>
+</html>
